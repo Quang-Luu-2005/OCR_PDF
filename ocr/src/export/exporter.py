@@ -5,7 +5,7 @@ from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
-from docx.oxml import parse_xml
+from docx.oxml import OxmlElement, parse_xml
 import re
 import logging
 import os
@@ -874,6 +874,30 @@ class WordExporter:
                     if num_rows > 0 and num_cols > 0:
                         table = doc.add_table(rows=num_rows, cols=num_cols)
                         table.style = 'Table Grid'
+                        table.autofit = False
+                        # Give the dataset/model columns enough room to keep
+                        # names such as CIFAR-100 and ResNet 110 together;
+                        # compact metric columns remain readable at 8 pt.
+                        column_widths = [1.0, 1.0, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65]
+                        if num_cols == len(column_widths):
+                            for column, width in zip(table.columns, column_widths):
+                                column.width = Inches(width)
+                            for row in table.rows:
+                                for cell, width in zip(row.cells, column_widths):
+                                    cell.width = Inches(width)
+
+                        # Keep scientific table rows intact across page breaks
+                        # and repeat the translated header on continuation
+                        # pages.  This is especially important for the wide
+                        # nine-column calibration tables.
+                        for row_index, row in enumerate(table.rows):
+                            tr_pr = row._tr.get_or_add_trPr()
+                            cant_split = OxmlElement('w:cantSplit')
+                            tr_pr.append(cant_split)
+                            if row_index == 0:
+                                repeat_header = OxmlElement('w:tblHeader')
+                                repeat_header.set('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val', 'true')
+                                tr_pr.append(repeat_header)
                         
                         for r_idx, row_data in enumerate(rows_data):
                             row_cells = table.rows[r_idx].cells
@@ -886,6 +910,10 @@ class WordExporter:
                                     lines_in_cell = cell_text.split('\n')
                                     p = row_cells[c_idx].paragraphs[0]
                                     add_formatted_text(p, lines_in_cell[0])
+                                    p.paragraph_format.space_after = Pt(0)
+                                    p.paragraph_format.line_spacing = 1.0
+                                    for run in p.runs:
+                                        run.font.size = Pt(8)
                                     
                                     # Format header row (first row) as bold
                                     if r_idx == 0:
@@ -896,6 +924,10 @@ class WordExporter:
                                     for cell_line in lines_in_cell[1:]:
                                         new_p = row_cells[c_idx].add_paragraph()
                                         add_formatted_text(new_p, cell_line)
+                                        new_p.paragraph_format.space_after = Pt(0)
+                                        new_p.paragraph_format.line_spacing = 1.0
+                                        for run in new_p.runs:
+                                            run.font.size = Pt(8)
                                         if r_idx == 0:
                                             for run in new_p.runs:
                                                 run.font.bold = True

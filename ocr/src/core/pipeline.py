@@ -465,8 +465,13 @@ class OCRPipeline:
                     extracted = document.extract_image(xref)
                     # Ignore thin decorative/rule images that are embedded in
                     # the PDF but are not figures (the source contains one on
-                    # the references page).
+                    # the references page). Some digital PDFs also embed tiny
+                    # glyph/icon XObjects; exporting those as figures creates
+                    # hundreds of blank-looking Word pages.
                     if (
+                        extracted.get("width", 0) < 200
+                        and extracted.get("height", 0) < 200
+                    ) or (
                         extracted.get("height", 0) <= 200
                         and extracted.get("width", 0) > extracted.get("height", 1) * 8
                     ):
@@ -589,6 +594,66 @@ class OCRPipeline:
         existing object-detection tables and the pediatric-radiograph paper's
         three metric tables.
         """
+        # Geifman and El-Yaniv (2017) emit each result table as two text
+        # blocks: one block for the caption/header and one block containing
+        # newline-delimited numeric cells. A page can contain several of these
+        # tables, so collect every header/data pair before returning.
+        selective_headers = []
+        for index, block in enumerate(blocks):
+            if len(block) < 5:
+                continue
+            text = block[4].strip()
+            if (
+                text.startswith("Table ")
+                and "Desired risk" in text
+                and "Train risk" in text
+                and "Risk bound" in text
+            ):
+                selective_headers.append(index)
+        if selective_headers:
+            table_indexes: set[int] = set()
+            rendered_tables: List[str] = []
+            for header_position, header_index in enumerate(selective_headers):
+                header_block = blocks[header_index]
+                header_lines = [line.strip() for line in header_block[4].splitlines() if line.strip()]
+                if len(header_lines) < 7:
+                    continue
+                caption = header_lines[0]
+                headers = header_lines[1:7]
+                data_index = None
+                next_header_y = (
+                    blocks[selective_headers[header_position + 1]][1]
+                    if header_position + 1 < len(selective_headers)
+                    else float("inf")
+                )
+                for candidate_index, candidate in enumerate(blocks):
+                    if candidate_index in selective_headers or len(candidate) < 5:
+                        continue
+                    if not (header_block[1] < candidate[1] < next_header_y):
+                        continue
+                    lines = [line.strip() for line in candidate[4].splitlines() if line.strip()]
+                    if len(lines) >= 6 and len(lines) % 6 == 0:
+                        data_index = candidate_index
+                        break
+                if data_index is None:
+                    continue
+                rows = [
+                    "| " + " | ".join(headers) + " |",
+                    "| " + " | ".join("---" for _ in headers) + " |",
+                ]
+                data_lines = [
+                    line.strip()
+                    for line in blocks[data_index][4].splitlines()
+                    if line.strip()
+                ]
+                for offset in range(0, len(data_lines), 6):
+                    cells = [cell.replace("|", "\\|") for cell in data_lines[offset : offset + 6]]
+                    rows.append("| " + " | ".join(cells) + " |")
+                table_indexes.update({header_index, data_index})
+                rendered_tables.append(caption + "\n" + "\n".join(rows))
+            if rendered_tables:
+                return table_indexes, "\n\n".join(rendered_tables)
+
         header_index = None
         column_count = 0
         for index, block in enumerate(blocks):
@@ -655,6 +720,26 @@ class OCRPipeline:
                 )
                 break
             if (
+                text.startswith("Dataset")
+                and "Uncalibrated" in text
+                and "Hist. Binning" in text
+                and "Matrix Scaling" in text
+            ):
+                header_index = index
+                column_count = 9
+                headers = (
+                    "Dataset",
+                    "Model",
+                    "Uncalibrated",
+                    "Hist. Binning",
+                    "Isotonic",
+                    "BBQ",
+                    "Temp. Scaling",
+                    "Vector Scaling",
+                    "Matrix Scaling",
+                )
+                break
+            if (
                 text.startswith("Network")
                 and "MAE" in text
                 and "MSE" in text
@@ -675,6 +760,43 @@ class OCRPipeline:
 
         header_block = blocks[header_index]
         header_y = header_block[1]
+
+        # The Guo et al. tables are emitted by PyMuPDF as one header block and
+        # one block containing all rows.  Split rows at the known dataset names
+        # and then peel off the seven percentage/value columns.  This uses the
+        # source PDF text, not translated output, so table structure and values
+        # remain deterministic.
+        if column_count == 9:
+            table_indexes = {header_index}
+            table_text_parts = []
+            for index, block in enumerate(blocks):
+                if (
+                    index != header_index
+                    and len(block) >= 5
+                    and header_y - 1 <= block[1] <= header_y + 215
+                    and block[2] - block[0] > 350
+                ):
+                    table_indexes.add(index)
+                    table_text_parts.append(block[4])
+            rows = [
+                "| " + " | ".join(headers) + " |",
+                "| " + " | ".join("---" for _ in range(column_count)) + " |",
+            ]
+            for table_text in table_text_parts:
+                # Each source row is emitted as nine newline-delimited text
+                # lines: dataset, model, then seven metric values.  Keeping
+                # the line boundaries also avoids mistaking the hyphen in
+                # names such as CIFAR-10 for a missing table value.
+                lines = [line.strip() for line in table_text.splitlines() if line.strip()]
+                for offset in range(0, len(lines), column_count):
+                    row_values = lines[offset : offset + column_count]
+                    if len(row_values) != column_count:
+                        continue
+                    rows.append("| " + " | ".join(row_values) + " |")
+            if len(rows) > 2:
+                return table_indexes, "\n".join(rows)
+            return set(), None
+
         table_indexes = {
             index
             for index, block in enumerate(blocks)

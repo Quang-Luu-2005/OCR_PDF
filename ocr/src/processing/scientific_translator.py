@@ -209,14 +209,107 @@ class ScientificTranslator:
         glossary_payload = [asdict(term) for term in glossary]
         seen_first_use_terms = set()
 
-        for batch_index, batch in enumerate(batches, start=1):
+        def request_batch(batch, first_use_terms, purpose):
             protected_items = {
                 block.block_id: self._protect(block.text) for block in batch
             }
-            request_items = [
-                {"id": block.block_id, "source": protected_items[block.block_id].text}
-                for block in batch
+            payload = {
+                "document_title": document_title,
+                "glossary": glossary_payload,
+                "include_english_on_first_use": first_use_terms,
+                "items": [
+                    {"id": block.block_id, "source": protected_items[block.block_id].text}
+                    for block in batch
+                ],
+            }
+            messages = [
+                {"role": "system", "content": self._translation_system_prompt()},
+                {
+                    "role": "user",
+                    "content": "Return JSON for this batch:\n"
+                    + json.dumps(payload, ensure_ascii=False),
+                },
             ]
+
+            def validate(data: Dict[str, Any]) -> None:
+                self._validate_translation_response(data, batch, protected_items)
+
+            try:
+                data, request_usage, cache_hit, retries = self._request_json(
+                    messages,
+                    purpose=purpose,
+                    validator=validate,
+                    max_tokens=self.max_tokens,
+                )
+                return (
+                    data,
+                    request_usage,
+                    int(cache_hit),
+                    retries,
+                    1,
+                )
+            except TranslationError as error:
+                # Gemini occasionally emits malformed JSON or drops a protected
+                # placeholder when a batch contains dense equations/tables. Split
+                # only those validation failures; quota/auth errors must surface.
+                cause = error.__cause__
+                splittable = isinstance(cause, (TranslationValidationError, json.JSONDecodeError))
+                if getattr(cause, "status_code", None) in {500, 502, 503, 504}:
+                    # Large Gemini requests can transiently fail with a service
+                    # error. Splitting reduces request size while preserving the
+                    # rule that quota/auth failures are surfaced to the caller.
+                    splittable = True
+                if not splittable:
+                    raise
+                if len(batch) <= 1:
+                    safe_single_block_fallback = isinstance(cause, json.JSONDecodeError) or any(
+                        marker in str(error)
+                        for marker in (
+                            "Translation IDs changed or were reordered",
+                            "changed source numerical values",
+                            "changed translated numerical values",
+                        )
+                    )
+                    if not safe_single_block_fallback:
+                        raise
+                    # A model can still omit or damage one very short block after
+                    # recursive splitting. Preserve the source block verbatim so
+                    # the rest of the document can be exported without data loss.
+                    logger.warning(
+                        "Translation validation failed for single block %s; preserving source text.",
+                        batch[0].block_id,
+                    )
+                    return (
+                        {
+                            "items": [
+                                {
+                                    "id": batch[0].block_id,
+                                    "corrected_source": batch[0].text,
+                                    "vi": batch[0].text,
+                                }
+                            ]
+                        },
+                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                        0,
+                        0,
+                        1,
+                    )
+                midpoint = max(1, len(batch) // 2)
+                left = request_batch(batch[:midpoint], first_use_terms, purpose + "-a")
+                right = request_batch(batch[midpoint:], [], purpose + "-b")
+                combined_usage = {
+                    key: left[1].get(key, 0) + right[1].get(key, 0)
+                    for key in ("input_tokens", "output_tokens", "total_tokens")
+                }
+                return (
+                    {"items": left[0]["items"] + right[0]["items"]},
+                    combined_usage,
+                    left[2] + right[2],
+                    left[3] + right[3],
+                    left[4] + right[4],
+                )
+
+        for batch_index, batch in enumerate(batches, start=1):
             batch_source = "\n".join(block.text for block in batch).casefold()
             first_use_terms = []
             for term in glossary:
@@ -228,35 +321,17 @@ class ScientificTranslator:
                 ):
                     first_use_terms.append(term.source)
                     seen_first_use_terms.add(term_key)
-            payload = {
-                "document_title": document_title,
-                "glossary": glossary_payload,
-                "include_english_on_first_use": first_use_terms,
-                "items": request_items,
-            }
-            messages = [
-                {"role": "system", "content": self._translation_system_prompt()},
-                {
-                    "role": "user",
-                    "content": "Return JSON for this batch:\n" + json.dumps(payload, ensure_ascii=False),
-                },
-            ]
-
-            def validate(data: Dict[str, Any]) -> None:
-                self._validate_translation_response(data, batch, protected_items)
-
-            data, request_usage, cache_hit, retries = self._request_json(
-                messages,
-                purpose=f"chunk-{batch_index:04d}",
-                validator=validate,
-                max_tokens=self.max_tokens,
+            data, request_usage, cache_hit, retries, parts = request_batch(
+                batch,
+                first_use_terms,
+                f"chunk-{batch_index:04d}",
             )
             self._accumulate_usage(usage, request_usage, cache_hit, retries)
-            usage.chunks += 1
+            usage.chunks += parts
 
             for item in data["items"]:
                 block_id = item["id"]
-                protected = protected_items[block_id]
+                protected = self._protect(next(block.text for block in batch if block.block_id == block_id))
                 corrected_by_id[block_id] = self._restore(
                     item["corrected_source"], protected.replacements
                 )

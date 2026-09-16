@@ -188,7 +188,105 @@ class MathExpressionProcessor:
             )
             page_records.append(record)
             self.records.append(record)
+
+        # Digital PDFs often store an unnumbered display equation as several
+        # small text blocks (for example, the definitions of acc/conf and the
+        # constraints in the supplementary material).  Those fragments cannot
+        # be safely reassembled as plain Markdown text.  Preserve the exact
+        # source crop as an image instead, while leaving numbered equations on
+        # the existing recognition path above.
+        for sequence, indexes in enumerate(
+            self._find_unnumbered_equation_groups(page, blocks, used_indexes),
+            start=1,
+        ):
+            used_indexes.update(indexes)
+            bbox = self._union_bbox([blocks[index][:4] for index in indexes])
+            clip = self._padded_clip(page, bbox)
+            equation_id = f"eq_p{page_number:03d}_u{sequence:03d}"
+            image_path = self.output_dir / f"{equation_id}.png"
+            scale = self.render_dpi / 72.0
+            page.get_pixmap(
+                matrix=__import__("fitz").Matrix(scale, scale),
+                clip=clip,
+                alpha=False,
+            ).save(str(image_path))
+            transcript = " ".join(
+                blocks[index][4].strip()
+                for index in sorted(indexes, key=lambda i: (blocks[i][1], blocks[i][0]))
+                if len(blocks[index]) >= 5 and blocks[index][4].strip()
+            )
+            record = EquationRecord(
+                equation_id=equation_id,
+                page_num=page_number,
+                bbox=tuple(float(value) for value in clip),
+                equation_number=None,
+                latex=None,
+                plain_text="",
+                symbols=[],
+                transcript=transcript,
+                image_path=str(image_path),
+                confidence=0.0,
+                validated=False,
+                output_mode="image",
+                consumed_block_indexes=sorted(indexes),
+                validation_error="Source crop preserved for an unnumbered display equation",
+            )
+            page_records.append(record)
+            self.records.append(record)
         return page_records
+
+    def _find_unnumbered_equation_groups(
+        self,
+        page: Any,
+        blocks: Sequence[tuple],
+        used_indexes: set[int],
+    ) -> List[List[int]]:
+        """Find short display-math fragments that have no right-margin number."""
+        candidates = [
+            index
+            for index, block in enumerate(blocks)
+            if index not in used_indexes
+            and len(block) >= 5
+            and self._looks_like_unnumbered_math(block)
+        ]
+        candidates.sort(key=lambda index: (blocks[index][1], blocks[index][0]))
+        groups: List[List[int]] = []
+        active_by_column: Dict[int, List[int]] = {}
+        for index in candidates:
+            block = blocks[index]
+            column = 0 if block[0] < page.rect.width * 0.5 else 1
+            previous_group = active_by_column.get(column)
+            previous = blocks[previous_group[-1]] if previous_group else None
+            if previous is not None and self._vertical_gap(previous, block) <= 16:
+                previous_group.append(index)
+            else:
+                previous_group = [index]
+                groups.append(previous_group)
+                active_by_column[column] = previous_group
+        return sorted(groups, key=lambda group: (blocks[group[0]][1], blocks[group[0]][0]))
+
+    @staticmethod
+    def _looks_like_unnumbered_math(block: tuple) -> bool:
+        text = " ".join(str(block[4]).split())
+        if not text or len(text) > 180:
+            return False
+        # These are labels embedded in vector figures, not equations.
+        if text.startswith("Error=") or text.startswith("ECE="):
+            return False
+        markers = (
+            "=", "∈", "≤", "≥", "∑", "Σ", "√", "\x10", "ˆ", "∀",
+            "P(", "q(", "F_", "ECE=", "MCE=", "β", "λ", "σ", "∂",
+        )
+        short_sum_fragment = text in {"M X", "n X", "i=1", "k=1"}
+        word_math = re.search(r"\b(?:max|min|argmax|exp|log|softmax)\b", text)
+        if not any(marker in text for marker in markers) and not short_sum_fragment and not word_math:
+            return False
+        words = text.split()
+        if len(words) > 16:
+            return False
+        # A short isolated symbol block such as M X, n X, or i=1 is part of
+        # a displayed sum; ordinary prose with a capital X is filtered above.
+        return len(words) <= 16 and (len(words) <= 12 or "=" in text)
 
     def save_index(self, path: str | Path, source_pdf: str | Path) -> Path:
         path = Path(path)
@@ -211,13 +309,25 @@ class MathExpressionProcessor:
     ) -> List[Tuple[int, str]]:
         anchors: List[Tuple[int, str]] = []
         for index, block in enumerate(blocks):
-            if len(block) < 5 or block[2] < page.rect.width * 0.88:
+            if len(block) < 5:
+                continue
+            # A sentence mentioning an equation number (for example, “see
+            # (2) below”) is not the equation itself.
+            if len(str(block[4]).split()) > 16:
                 continue
             matches = list(self._NUMBER_RE.finditer(block[4]))
             if not matches:
                 continue
-            # Equation numbers in journal layouts sit at the right margin and
-            # share a short horizontal band with mathematical glyphs.
+            # Equation numbers in journal layouts sit at the right edge of one
+            # of the two columns, not necessarily at the page's right margin.
+            # Accept both the left-column and right-column edge.
+            right_edge_of_column = (
+                page.rect.width * 0.45 <= block[2]
+                and block[2] >= page.rect.width * 0.45
+            )
+            if not right_edge_of_column:
+                continue
+            # They share a short horizontal band with mathematical glyphs.
             if block[3] - block[1] > 35:
                 continue
             nearby_math = any(
@@ -237,11 +347,21 @@ class MathExpressionProcessor:
         used_indexes: set[int],
     ) -> List[int]:
         anchor = blocks[anchor_index]
-        min_x = page.rect.width * 0.30
+        # The equation may begin near the left edge of its column (fractions
+        # and summation limits often do), so use the column boundary instead
+        # of the previous page-wide 30% cutoff.
+        min_x = page.rect.width * (0.08 if anchor[0] <= page.rect.width * 0.5 else 0.55)
         indexes = []
         for index, block in enumerate(blocks):
             if index in used_indexes or len(block) < 5 or not block[4].strip():
                 continue
+            if index != anchor_index and len(str(block[4]).split()) > 16:
+                continue
+            if page.rect.width >= 550:
+                anchor_is_left_column = anchor[0] < page.rect.width * 0.5
+                block_is_left_column = block[0] < page.rect.width * 0.5
+                if anchor_is_left_column != block_is_left_column:
+                    continue
             if block[0] < min_x or self._vertical_gap(anchor, block) > 18:
                 continue
             short_math_fragment = (
@@ -260,7 +380,12 @@ class MathExpressionProcessor:
         text = block[4] if len(block) >= 5 else ""
         if any(ord(char) < 32 and char not in "\r\n\t" for char in text):
             return True
-        if re.search(r"[=\u2212+\u00d7\u00f7\u2211\u222b]", text):
+        compact = "".join(str(text).split())
+        if len(compact) <= 6 and any(char in compact for char in "ˆ^∑Σ√∀∈≤≥"):
+            return True
+        if re.search(r"[=\u2212+\u00d7\u00f7\u2211\u222b\u2208\u2264\u2265]", text):
+            return True
+        if re.search(r"\b(?:max|min|argmax|exp|log|softmax)\b", text):
             return True
         return bool(self._NUMBER_RE.search(text) and len(text.strip()) < 80)
 
