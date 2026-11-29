@@ -3,7 +3,9 @@
 Each argument is a downloaded `rag_eval_out` directory (one per shard). The
 script refuses to merge unless every shard ran the full mode on the same
 commit, model revision, vLLM version and serving layout, the shards cover
-0..K-1 exactly once, and the slices tile all valid rows with no gaps.
+0..K-1 exactly once, the slices tile all valid rows with no gaps, and both
+arms scored every question in every shard. A metric cell that RAGAS left NaN
+(unparseable judge output) is allowed and recorded in `merged_meta.json`.
 
 Example:
     python chatbot/evaluation/kaggle_rag_eval/merge_shards.py --out merged \
@@ -32,9 +34,22 @@ def load(shard_dir: Path) -> dict:
         raise SystemExit(f"{shard_dir}: run_mode is {rt.get('run_mode')!r}, not 'full'")
     if not rt.get("shard"):
         raise SystemExit(f"{shard_dir}: not a sharded run")
-    if sm.get("status") != "complete":
-        raise SystemExit(f"{shard_dir}: shard summary is {sm.get('status')!r}")
-    return {"dir": shard_dir, "runtime": rt}
+    # Every question must be scored by both arms. A single metric may still be
+    # NaN when the judge's output could not be parsed; temperature is 0, so a
+    # rerun would repeat it. Those cells are kept and counted, and summarize.py
+    # reports each metric with its own n.
+    expected = rt.get("expected_questions")
+    for arm in ARMS:
+        rows = sm.get(arm, {}).get("rows")
+        if rows != expected:
+            raise SystemExit(f"{shard_dir}: {arm} has {rows} rows, expected {expected}")
+        if rt.get("evaluation", {}).get(arm, {}).get("exit_code") != 0:
+            raise SystemExit(f"{shard_dir}: {arm} eval did not exit cleanly")
+    nan_cells = {
+        arm: {m: expected - v["n_valid"] for m, v in sm[arm]["metrics"].items() if v["n_valid"] != expected}
+        for arm in ARMS
+    }
+    return {"dir": shard_dir, "runtime": rt, "nan_cells": nan_cells}
 
 
 def main() -> None:
@@ -82,12 +97,14 @@ def main() -> None:
         merged.to_csv(args.out / f"{arm}_ragas.csv", index=False, encoding="utf-8-sig")
 
     meta = {
-        "merged_from": [str(s["dir"]) for s in shards],
+        # Only the job folder name, not the local path to it.
+        "merged_from": [s["dir"].resolve().parent.name for s in shards],
         "commit": first["source"]["commit"],
         **{k: first.get(k) for k in SAME},
         "serving": {k: first["serving"][k] for k in ("layout", "attention_backend")},
         "shards": [s["runtime"]["shard"] for s in shards],
         "eval_seconds": [s["runtime"].get("timings", {}).get("evaluate") for s in shards],
+        "judge_nan_cells": [s["nan_cells"] for s in shards],
     }
     meta_path = args.out / "merged_meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -95,12 +95,15 @@ def main() -> None:
         "proposed": _arm_stats(prop, args.expected),
         "paired": _paired(base, prop, args.n_boot, seed=0) if base is not None and prop is not None else {},
     }
-    complete = all(
-        summary[arm]["rows"] == args.expected
-        and all(summary[arm]["metrics"].get(m, {}).get("n_valid", 0) == args.expected for m in METRICS)
-        for arm in ("baseline", "proposed")
-    )
+    # "complete" means every question was answered and scored by both arms. A
+    # metric cell can still be NaN when the judge's output was unparseable;
+    # those are counted separately and each metric keeps its own n.
+    complete = all(summary[arm]["rows"] == args.expected for arm in ("baseline", "proposed"))
     summary["status"] = "complete" if complete else "incomplete"
+    summary["judge_nan_cells"] = {
+        arm: sum(args.expected - summary[arm]["metrics"].get(m, {}).get("n_valid", 0) for m in METRICS)
+        for arm in ("baseline", "proposed")
+    } if complete else None
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -111,6 +114,15 @@ def main() -> None:
         f"Expected questions per arm: {args.expected}. "
         f"Rows: baseline {summary['baseline']['rows']}, proposed {summary['proposed']['rows']}.",
         "",
+    ]
+    nan = summary["judge_nan_cells"]
+    if nan and any(nan.values()):
+        lines += [
+            f"Unparseable judge outputs (NaN cells): baseline {nan['baseline']}, proposed {nan['proposed']}. "
+            "Each metric is reported with its own n; paired differences use questions where both arms have a value.",
+            "",
+        ]
+    lines += [
         "| Metric | Baseline mean (n) | Proposed mean (n) | Paired n | Diff (P−B) | 95% CI |",
         "|---|---|---|---|---|---|",
     ]

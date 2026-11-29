@@ -67,7 +67,24 @@ Both are scored with RAGAS on context recall, answer correctness, faithfulness a
 - a pinned commit with SHA-256-verified inputs;
 - paired bootstrap 95% confidence intervals.
 
-The 120 questions are split across four sharded jobs, then merged and checked. Results will be added here when the re-run finishes.
+The 120 questions are split across four sharded jobs, then merged and checked.
+
+### Results (re-run, November 2026)
+
+All 120 questions, scored by both systems. The difference is proposed − baseline, paired by question, with a bootstrap 95% CI (10,000 resamples).
+
+| Metric | Baseline | Proposed | Difference | 95% CI |
+|---|---|---|---|---|
+| Context recall | 0.528 | 0.398 | **−0.126** | [−0.220, −0.034] |
+| Answer correctness | 0.557 | 0.454 | **−0.103** | [−0.156, −0.050] |
+| Faithfulness | 0.631 | 0.591 | −0.050 | [−0.128, +0.025] |
+| Answer relevancy | 0.617 | 0.473 | **−0.144** | [−0.211, −0.080] |
+
+Under this protocol, the proposed pipeline scores **lower** than the naive baseline on context recall, answer correctness and answer relevancy, and the CI excludes zero for all three. Faithfulness is inconclusive. The earlier CSVs in `chatbot/evaluation/results/` point the same way, but they covered different question subsets (49 baseline rows, 64 proposed). They also capped the judge at 512 tokens for the baseline and 2048 for the proposed system. This re-run is the first like-for-like comparison, and it shows the gap is real.
+
+Four metric cells (3 baseline faithfulness, 1 proposed context recall) are NaN because the judge returned unparseable JSON. Each metric is reported with its own n.
+
+The merged CSVs, summary and run metadata are in [`chatbot/evaluation/results/kaggle_rerun_20261128/`](chatbot/evaluation/results/kaggle_rerun_20261128/).
 
 ## Quick start
 
